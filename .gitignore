@@ -1,0 +1,30 @@
+# Rust build output
+/target/
+/examples/
+
+*.dll
+*.so
+*.dylib
+*.pdb
+*.exe
+
+# Rust IDE / editors
+.idea/
+.vscode/
+
+# Environment variables / secrets
+.env
+.env.*
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Rust backup files
+*.rs.bk
+
+# Logs
+*.log
+
+# Local configuration
+config.local.toml

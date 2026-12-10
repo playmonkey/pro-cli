@@ -1628,6 +1628,73 @@ mod tests {
     #[cfg(windows)]
     #[test]
     #[ignore = "spawns a real cmd.exe; run explicitly with --ignored"]
+    fn probe_cls() {
+        let poll_for = |term: &mut Terminal, ms: u64| {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            while std::time::Instant::now() < until {
+                term.poll();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+
+        for (label, shell, fill, immediate) in [
+            ("cmd", ShellKind::Cmd, "for /l %i in (1,1,60) do @echo LINE%i\r", false),
+            ("powershell", ShellKind::PowerShell, "1..60 | %% { \"LINE$_\" }\r", false),
+            ("cmd-immediate", ShellKind::Cmd, "for /l %i in (1,1,60) do @echo LINE%i\r", true),
+            ("powershell-immediate", ShellKind::PowerShell, "1..60 | %% { \"LINE$_\" }\r", true),
+        ] {
+            let mut term = Terminal::new(
+                "test".to_string(),
+                0,
+                crate::session::home_dir(),
+                shell,
+            )
+            .expect("spawn shell");
+
+            if immediate {
+                term.resize(40, 120);
+            }
+            poll_for(&mut term, 800);
+            if !immediate {
+                term.resize(40, 120);
+            }
+            poll_for(&mut term, 200);
+            term.write_input(b"echo 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\r");
+            poll_for(&mut term, 300);
+            term.write_input(fill.as_bytes());
+            poll_for(&mut term, 2500);
+            let (rb, cb) = term.parser.screen().cursor_position();
+            let sb = term.parser.screen().scrollback_len();
+            println!("[{label}] before cls size={}x{} cursor={},{} scrollback={}", term.rows, term.cols, rb, cb, sb);
+            term.write_input(b"cls\r");
+            poll_for(&mut term, 1500);
+            let screen = term.parser.screen();
+            let (ar, ac) = screen.cursor_position();
+            println!("[{label}] after cls size={}x{} cursor={},{} scrollback={}", term.rows, term.cols, ar, ac, screen.scrollback_len());
+            let mut nonempty = 0;
+            for row in 0..term.rows {
+                let mut line = String::new();
+                for col in 0..term.cols {
+                    if let Some(cell) = screen.cell(row, col) {
+                        let t = cell.contents();
+                        if t.is_empty() { line.push(' '); } else { line.push_str(t); }
+                    }
+                }
+                let trimmed = line.trim_end();
+                if !trimmed.is_empty() {
+                    nonempty += 1;
+                    println!("  row {row:02}: {:?}", &trimmed.chars().take(50).collect::<String>());
+                }
+            }
+            println!("  nonempty rows: {nonempty}");
+            let _ = term.child.kill();
+            let _ = term.child.wait();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "spawns a real cmd.exe; run explicitly with --ignored"]
     fn pty_round_trip_echoes_input() {
         let mut term = Terminal::new(
             "test".to_string(),

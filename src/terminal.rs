@@ -250,6 +250,7 @@ pub struct Terminal {
     scroll: usize,
     osc_cwd: Arc<Mutex<Option<PathBuf>>>,
     cwd_changed: bool,
+    history_changed: bool,
     sel_start: Option<(u16, u16)>,
     sel_end: Option<(u16, u16)>,
     selecting: bool,
@@ -285,10 +286,25 @@ impl Terminal {
         shell: ShellKind,
         launch: LaunchCommand,
     ) -> anyhow::Result<Terminal> {
+        Self::new_with_command_sized(title, session_id, theme, cwd, shell, launch, INITIAL_ROWS, INITIAL_COLS)
+    }
+
+    pub fn new_with_command_sized(
+        title: String,
+        session_id: usize,
+        theme: usize,
+        cwd: PathBuf,
+        shell: ShellKind,
+        launch: LaunchCommand,
+        rows: u16,
+        cols: u16,
+    ) -> anyhow::Result<Terminal> {
         let pty_system = native_pty_system();
+        let rows = rows.max(1);
+        let cols = cols.max(1);
         let pair = pty_system.openpty(PtySize {
-            rows: INITIAL_ROWS,
-            cols: INITIAL_COLS,
+            rows,
+            cols,
             pixel_width: 0,
             pixel_height: 0,
         })?;
@@ -327,8 +343,6 @@ impl Terminal {
             .name("multitabconsole-writer".into())
             .spawn(move || writer_loop(writer, input_rx))?;
 
-        let rows = INITIAL_ROWS;
-        let cols = INITIAL_COLS;
         let osc_cwd = Arc::new(Mutex::new(None));
         let parser = Parser::new_with_callbacks(
             NonZeroU16::new(rows).unwrap_or(NonZeroU16::MIN),
@@ -363,6 +377,7 @@ impl Terminal {
             scroll: 0,
             osc_cwd,
             cwd_changed: false,
+            history_changed: false,
             sel_start: None,
             sel_end: None,
             selecting: false,
@@ -419,6 +434,16 @@ impl Terminal {
         changed
     }
 
+    pub fn take_history_changed(&mut self) -> bool {
+        let changed = self.history_changed;
+        self.history_changed = false;
+        changed
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        (self.rows, self.cols)
+    }
+
     fn resize(&mut self, rows: u16, cols: u16) {
         let rows = rows.max(1);
         let cols = cols.max(1);
@@ -462,7 +487,9 @@ impl Terminal {
     }
 
     fn record_input_bytes(&mut self, bytes: &[u8]) {
-        for &b in bytes {
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
             match b {
                 b'\r' | b'\n' => {
                     let cmd = self.input_buffer.trim().to_string();
@@ -470,33 +497,56 @@ impl Terminal {
                         self.update_cwd_from_command(&cmd);
                         if self.history.last().map(|s| s.as_str()) != Some(cmd.as_str()) {
                             self.history.push(cmd);
+                            self.history_changed = true;
                         }
-                        if self.history.len() > 200 {
-                            let start = self.history.len() - 200;
+                        if self.history.len() > crate::session::MAX_HISTORY {
+                            let start = self.history.len() - crate::session::MAX_HISTORY;
                             self.history.drain(0..start);
+                            self.history_changed = true;
                         }
                     }
                     self.input_buffer.clear();
                     self.history_pos = None;
                     self.history_draft.clear();
+                    i += 1;
                 }
                 0x08 | 0x7f => {
                     self.input_buffer.pop();
+                    i += 1;
                 }
                 0x15 => {
-                    // Ctrl+U - clear line (used by history replacement)
+                    // Ctrl+U - clear line
                     self.input_buffer.clear();
+                    i += 1;
                 }
                 0x03 => {
                     // Ctrl+C cancels current line edit
                     self.input_buffer.clear();
                     self.history_pos = None;
                     self.history_draft.clear();
+                    i += 1;
                 }
                 0x1b => {
-                    // Escape - don't guess; keep buffer but reset history nav
+                    // Skip escape sequences (arrows, function keys, etc.) so they don't pollute the input buffer.
                     self.history_pos = None;
                     self.history_draft.clear();
+                    i += 1;
+                    if i < bytes.len() {
+                        match bytes[i] {
+                            b'[' => {
+                                i += 1;
+                                while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                                    i += 1;
+                                }
+                                if i < bytes.len() { i += 1; }
+                            }
+                            b'O' => {
+                                i += 1;
+                                if i < bytes.len() { i += 1; }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 0x20..=0x7e => {
                     self.input_buffer.push(b as char);
@@ -504,8 +554,11 @@ impl Terminal {
                         let excess = self.input_buffer.len() - 4096;
                         self.input_buffer.drain(0..excess);
                     }
+                    i += 1;
                 }
-                _ => {}
+                _ => {
+                    i += 1;
+                }
             }
         }
     }
@@ -772,7 +825,10 @@ pub fn show(ui: &mut egui::Ui, term: &mut Terminal, font_size: f32, auto_focus: 
     term.resize(rows, cols);
 
     if focused && !term.is_exited() {
-        let (mut bytes, history_dir) = ui.input(|input| {
+        let in_alt = term.parser.screen().alternate_screen();
+        let app_cursor = term.parser.screen().application_cursor();
+
+        let (bytes, history_dir) = ui.input(|input| {
             let mut hist: Option<i32> = None;
             for event in &input.events {
                 if let egui::Event::Key {
@@ -782,18 +838,14 @@ pub fn show(ui: &mut egui::Ui, term: &mut Terminal, font_size: f32, auto_focus: 
                     ..
                 } = event
                 {
-                    if !modifiers.ctrl && !modifiers.alt && !modifiers.command && !modifiers.shift {
-                        if *key == egui::Key::ArrowUp {
-                            hist = Some(-1);
-                        } else if *key == egui::Key::ArrowDown {
-                            hist = Some(1);
-                        }
+                    if let Some(dir) = history_nav_dir(*modifiers, *key, in_alt) {
+                        hist = Some(dir);
+                        break;
                     }
                 }
             }
 
             if let Some(_dir) = hist {
-                // Don't let arrow key events produce ESC[A/B bytes at all.
                 let filtered_events: Vec<egui::Event> = input
                     .events
                     .iter()
@@ -809,24 +861,19 @@ pub fn show(ui: &mut egui::Ui, term: &mut Terminal, font_size: f32, auto_focus: 
                     })
                     .cloned()
                     .collect();
-                (event_bytes(&filtered_events, input.modifiers), hist)
+                (event_bytes(&filtered_events, input.modifiers, app_cursor), hist)
             } else {
-                (event_bytes(&input.events, input.modifiers), None)
+                (event_bytes(&input.events, input.modifiers, app_cursor), None)
             }
         });
 
-        let in_alt = term.parser.screen().alternate_screen();
         if let Some(dir) = history_dir {
-            if !in_alt {
-                let current = term.input_buffer.clone();
-                let repl = term.history_navigate(dir).unwrap_or_else(|| term.input_buffer.clone());
-                bytes = replace_line_bytes(&current, &repl);
-                if !bytes.is_empty() {
-                    term.write_input(&bytes);
-                }
+            let current = term.input_buffer.clone();
+            let repl = term.history_navigate(dir).unwrap_or_else(|| term.input_buffer.clone());
+            let out = replace_line_bytes(&current, &repl);
+            if !out.is_empty() {
+                term.write_input(&out);
             }
-            // In alt-screen apps, drop the arrow (we already stripped it) - better than leaking ESC chars.
-            // Full-screen apps usually handle their own keys; if needed we can revisit.
         } else if !bytes.is_empty() {
             if !in_alt {
                 term.record_input_bytes(&bytes);
@@ -1416,7 +1463,7 @@ fn selection_for_row(sel: Option<((u16,u16),(u16,u16))>, row: u16, cols: u16) ->
 }
 
 /// Translate keyboard/paste events for one frame into bytes for the shell.
-fn event_bytes(events: &[egui::Event], modifiers: egui::Modifiers) -> Vec<u8> {
+fn event_bytes(events: &[egui::Event], modifiers: egui::Modifiers, app_cursor: bool) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut saw_special_key = false;
     for event in events {
@@ -1427,7 +1474,7 @@ fn event_bytes(events: &[egui::Event], modifiers: egui::Modifiers) -> Vec<u8> {
             ..
         } = event
         {
-            if !km.ctrl && !km.alt && key_sequence(*key).is_some() {
+            if !km.ctrl && !km.alt && key_sequence(*key, app_cursor).is_some() {
                 saw_special_key = true;
                 break;
             }
@@ -1467,8 +1514,8 @@ fn event_bytes(events: &[egui::Event], modifiers: egui::Modifiers) -> Vec<u8> {
                     if let Some(byte) = control_byte(*key) {
                         bytes.push(byte);
                     }
-                } else if !modifiers.ctrl {
-                    if let Some(seq) = key_sequence(*key) {
+                } else if !modifiers.ctrl && !modifiers.alt {
+                    if let Some(seq) = key_sequence(*key, app_cursor) {
                         bytes.extend_from_slice(seq);
                     }
                 }
@@ -1477,6 +1524,23 @@ fn event_bytes(events: &[egui::Event], modifiers: egui::Modifiers) -> Vec<u8> {
         }
     }
     bytes
+}
+
+fn history_nav_dir(modifiers: egui::Modifiers, key: egui::Key, in_alt: bool) -> Option<i32> {
+    // Plain Up/Down must ALWAYS pass through to the PTY.
+    // This preserves shell readline/editing and full-screen apps like qb.
+    // Persisted session-history recall is explicit: Alt+Up / Alt+Down (normal screen only).
+    if in_alt {
+        return None;
+    }
+    if !modifiers.alt || modifiers.ctrl || modifiers.command || modifiers.shift {
+        return None;
+    }
+    match key {
+        egui::Key::ArrowUp => Some(-1),
+        egui::Key::ArrowDown => Some(1),
+        _ => None,
+    }
 }
 
 fn control_byte(key: egui::Key) -> Option<u8> {
@@ -1516,15 +1580,15 @@ fn control_byte(key: egui::Key) -> Option<u8> {
     Some(byte)
 }
 
-fn key_sequence(key: egui::Key) -> Option<&'static [u8]> {
+fn key_sequence(key: egui::Key, app_cursor: bool) -> Option<&'static [u8]> {
     use egui::Key;
     let seq: &'static [u8] = match key {
-        Key::ArrowUp => b"\x1b[A",
-        Key::ArrowDown => b"\x1b[B",
-        Key::ArrowRight => b"\x1b[C",
-        Key::ArrowLeft => b"\x1b[D",
-        Key::Home => b"\x1b[H",
-        Key::End => b"\x1b[F",
+        Key::ArrowUp => if app_cursor { b"\x1bOA" } else { b"\x1b[A" },
+        Key::ArrowDown => if app_cursor { b"\x1bOB" } else { b"\x1b[B" },
+        Key::ArrowRight => if app_cursor { b"\x1bOC" } else { b"\x1b[C" },
+        Key::ArrowLeft => if app_cursor { b"\x1bOD" } else { b"\x1b[D" },
+        Key::Home => if app_cursor { b"\x1bOH" } else { b"\x1b[H" },
+        Key::End => if app_cursor { b"\x1bOF" } else { b"\x1b[F" },
         Key::PageUp => b"\x1b[5~",
         Key::PageDown => b"\x1b[6~",
         Key::Insert => b"\x1b[2~",
@@ -1597,7 +1661,7 @@ mod tests {
             Event::Text("ls".to_string()),
             key_event(Key::Enter, Modifiers::NONE, true),
         ];
-        assert_eq!(event_bytes(&events, Modifiers::NONE), b"ls\r");
+        assert_eq!(event_bytes(&events, Modifiers::NONE, false), b"ls\r");
     }
 
     #[test]
@@ -1607,7 +1671,7 @@ mod tests {
             key_event(Key::Backspace, Modifiers::NONE, true),
             key_event(Key::Tab, Modifiers::NONE, true),
         ];
-        assert_eq!(event_bytes(&events, Modifiers::NONE), b"\x1b[A\x7f\t");
+        assert_eq!(event_bytes(&events, Modifiers::NONE, false), b"\x1b[A\x7f\t");
     }
 
     #[test]
@@ -1616,13 +1680,22 @@ mod tests {
             key_event(Key::C, Modifiers::CTRL, true),
             key_event(Key::V, Modifiers::CTRL, true),
         ];
-        assert_eq!(event_bytes(&events, Modifiers::CTRL), b"\x03");
+        assert_eq!(event_bytes(&events, Modifiers::CTRL, false), b"\x03");
     }
 
     #[test]
     fn ignores_text_while_ctrl_is_held() {
         let events = [Event::Text("x".to_string())];
-        assert!(event_bytes(&events, Modifiers::CTRL).is_empty());
+        assert!(event_bytes(&events, Modifiers::CTRL, false).is_empty());
+    }
+
+    #[test]
+    fn history_nav_alt_only_plain_arrows_passthrough() {
+        assert_eq!(history_nav_dir(Modifiers::ALT, Key::ArrowUp, false), Some(-1));
+        assert_eq!(history_nav_dir(Modifiers::ALT, Key::ArrowDown, false), Some(1));
+        assert_eq!(history_nav_dir(Modifiers::NONE, Key::ArrowUp, false), None);
+        assert_eq!(history_nav_dir(Modifiers::SHIFT, Key::ArrowUp, false), None);
+        assert_eq!(history_nav_dir(Modifiers::ALT, Key::ArrowUp, true), None);
     }
 
     #[cfg(windows)]

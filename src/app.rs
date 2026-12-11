@@ -10,6 +10,18 @@ use crate::terminal::{self, LaunchCommand, ShellKind, Terminal};
 use crate::themes;
 
 const MAX_TABS: usize = 32;
+const DEFAULT_ROWS: u16 = 24;
+const DEFAULT_COLS: u16 = 80;
+
+fn estimate_grid(width: f32, height: f32, font_size: f32) -> (u16, u16) {
+    let cell_w = (font_size * 0.62).max(1.0);
+    let cell_h = (font_size * 1.25).max(1.0);
+    let chrome_h = 120.0;
+    let pad = 12.0;
+    let cols = ((width - pad) / cell_w).floor().clamp(20.0, 1000.0) as u16;
+    let rows = ((height - chrome_h - pad) / cell_h).floor().clamp(5.0, 1000.0) as u16;
+    (rows, cols)
+}
 
 pub struct App {
     tabs: Vec<Terminal>,
@@ -31,6 +43,8 @@ pub struct App {
     ssh_port: String,
     ssh_args: String,
     next_session_id: usize,
+    last_rows: u16,
+    last_cols: u16,
 }
 
 impl App {
@@ -52,6 +66,7 @@ impl App {
             .map(|s| s.ssh_profiles.clone())
             .unwrap_or_default();
 
+        let (init_cols, init_rows) = estimate_grid(1100.0, 720.0, font_size);
         let mut app = App {
             tabs: Vec::new(),
             active: 0,
@@ -72,6 +87,8 @@ impl App {
             ssh_port: "22".to_string(),
             ssh_args: String::new(),
             next_session_id: 1,
+            last_rows: init_rows,
+            last_cols: init_cols,
         };
 
         if !app.show_restore {
@@ -99,7 +116,17 @@ impl App {
     fn spawn_tab(&mut self, title: String, theme: usize, cwd: PathBuf, shell: ShellKind) -> bool {
         let session_id = self.next_session_id;
         self.next_session_id += 1;
-        match Terminal::new_with_session(title, session_id, theme, cwd.clone(), shell) {
+        let command = shell.launch_command();
+        match Terminal::new_with_command_sized(
+            title,
+            session_id,
+            theme,
+            cwd.clone(),
+            shell,
+            command,
+            self.last_rows,
+            self.last_cols,
+        ) {
             Ok(tab) => {
                 self.tabs.push(tab);
                 self.active = self.tabs.len() - 1;
@@ -149,7 +176,7 @@ impl App {
         };
         let session_id = self.next_session_id;
         self.next_session_id += 1;
-        match Terminal::new_with_command(title, session_id, theme, cwd, shell, launch) {
+        match Terminal::new_with_command_sized(title, session_id, theme, cwd, shell, launch, self.last_rows, self.last_cols) {
             Ok(mut tab) => {
                 tab.ssh = Some(profile);
                 self.tabs.push(tab);
@@ -688,6 +715,9 @@ impl App {
             } else if let Some(tab) = self.tabs.get_mut(active) {
                 let id = ui.make_persistent_id(("terminal", active));
                 terminal::show(ui, tab, font_size, auto_focus, id);
+                let (rows, cols) = tab.size();
+                self.last_rows = rows;
+                self.last_cols = cols;
                 term_id = Some(id);
             }
         });
@@ -747,6 +777,9 @@ impl eframe::App for App {
         for tab in &mut self.tabs {
             activity |= tab.poll();
             if tab.take_cwd_changed() {
+                self.dirty = true;
+            }
+            if tab.take_history_changed() {
                 self.dirty = true;
             }
         }
